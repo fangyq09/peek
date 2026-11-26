@@ -1,0 +1,25 @@
+[package]
+name = "peek"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.33"
+#eframe = { version = "0.33", features = ["wgpu"] }
+egui = "0.33"
+image = "0.25"
+rfd = "0.15"
+arboard = "3"
+resvg = "0.45"
+fast_image_resize = "5"
+
+[patch.crates-io]
+egui = { git = "https://github.com/fangyq09/egui-0.33.3-patch.git" }
+
+[profile.release]
+opt-level = 3        # 最高级优化
+lto = "fat"          # 开启全代码增量优化 (Link Time Optimization)
+codegen-units = 1    # 牺牲编译速度换取更好的全局优化
+panic = "abort"      # 移除 panic 栈回溯信息，减小体积并提升性能
+strip = true         # 移除符号表，进一步压缩体积
+
