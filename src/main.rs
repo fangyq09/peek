@@ -9,11 +9,15 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use fast_image_resize as fir;
 
+
+use ui_kit::{flat_menu_button, menu_value, setup_fonts, load_icon};
+
 const APP_TITLE: &str = "轻看·图片查看器";
 const ANIM_MAX_BYTES: usize = 400 * 1024 * 1024; // 所有帧的像素总量上限
 
 const SHORTCUTS: &[(KeyboardShortcut, Action)] = &[
 	(KeyboardShortcut::new(Modifiers::COMMAND, Key::O), Action::Open),
+	(KeyboardShortcut::new(Modifiers::COMMAND, Key::C), Action::Copy),
 	(KeyboardShortcut::new(Modifiers::COMMAND, Key::V), Action::Paste),
 	(KeyboardShortcut::new(Modifiers::SHIFT, Key::R), Action::RotateCcw),
 	(KeyboardShortcut::new(Modifiers::NONE, Key::R), Action::RotateCw),
@@ -33,6 +37,7 @@ enum FitMode {
 #[derive(Clone, Copy)]
 enum Action {
 	Open,
+	Copy,
 	Paste,
 	RotateCw,
 	RotateCcw,
@@ -95,6 +100,8 @@ struct ImageViewer {
 	svg_custom_edge: f32,               // “自定义尺寸”输入框的值
 	svg_probe: Option<(PathBuf, bool)>, // is_svg 的结果缓存，避免每帧读文件
 	max_display_edge: Option<u32>,
+	swap_zoom_modes: bool,
+	show_help: bool,
 }
 
 impl Default for ImageViewer {
@@ -122,6 +129,8 @@ impl Default for ImageViewer {
 			svg_custom_edge: 1024.0,
 			svg_probe: None,
 			max_display_edge: Some(4096),
+			swap_zoom_modes: false, //默认以布画为中心：false 
+			show_help: false,
 		}
 	}
 }
@@ -157,14 +166,6 @@ fn fit_to(&mut self, mode: FitMode) {
 			return;
 		}
 
-		//// 90° 或 270° 时，视觉上的宽高互换
-		//let is_sideways = ((self.rotation_deg - 90.0).abs() < 0.01)
-		//	|| ((self.rotation_deg - 270.0).abs() < 0.01);
-		//let (eff_w, eff_h) = if is_sideways {
-		//	(tex_size.y, tex_size.x)
-		//} else {
-		//	(tex_size.x, tex_size.y)
-		//};
 		let (eff_w, eff_h) = self.rotated_extent(tex_size);
 
 		let target_zoom = match mode {
@@ -185,13 +186,6 @@ fn fit_inside(&mut self, allow_upscale: bool) {
 		return;
 	}
 
-	//let is_sideways = ((self.rotation_deg - 90.0).abs() < 0.01)
-	//	|| ((self.rotation_deg - 270.0).abs() < 0.01);
-	//let (eff_w, eff_h) = if is_sideways {
-	//	(tex_size.y, tex_size.x)
-	//} else {
-	//	(tex_size.x, tex_size.y)
-	//};
 	let (eff_w, eff_h) = self.rotated_extent(tex_size);
 
 	let mut zoom = (self.canvas_size.x / eff_w).min(self.canvas_size.y / eff_h);
@@ -201,6 +195,37 @@ fn fit_inside(&mut self, allow_upscale: bool) {
 	self.zoom = zoom.clamp(0.05, 20.0);
 	self.pan = egui::Vec2::ZERO;
 }
+}
+//图片缩放逻辑
+impl ImageViewer {
+	const MIN_ZOOM: f32 = 0.05;
+	const MAX_ZOOM: f32 = 20.0;
+
+	// 以画布中心为锚点按倍率因子缩放（适合快捷键放大/缩小）
+	fn zoom_by_at_center(&mut self, factor: f32) {
+		if self.texture.is_none() {
+			return;
+		}
+		let old_zoom = self.zoom;
+		let new_zoom = (old_zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+		let ratio = new_zoom / old_zoom;
+		self.pan *= ratio;
+		self.zoom = new_zoom;
+	}
+
+	// 以指定屏幕坐标为锚点按倍率因子缩放（适合 Ctrl + 滚轮）
+	fn zoom_by_at_point(&mut self, factor: f32, anchor: egui::Pos2, canvas_center: egui::Pos2) {
+		if self.texture.is_none() {
+			return;
+		}
+		let old_zoom = self.zoom;
+		let new_zoom = (old_zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+		let ratio = new_zoom / old_zoom;
+
+		let offset_from_center = anchor - canvas_center;
+		self.pan = offset_from_center * (1.0 - ratio) + self.pan * ratio;
+		self.zoom = new_zoom;
+	}
 }
 
 // 把 RGBA 像素显示为当前图片（文件和剪贴板共用）
@@ -756,7 +781,7 @@ impl ImageViewer {
 					Some(path.to_path_buf()),
 				);
 				if size[0] as u32 != ow || size[1] as u32 != oh {
-					self.status = format!("原图 {ow}x{oh}: 显示 {}x{}（Shift+A切换原尺寸）", size[0], size[1]);
+					self.status = format!("原图 {ow}x{oh} 显示 {}x{}（Shift+A原图显示）", size[0], size[1]);
 				} else if max_edge.is_none() {
 					self.status = format!("原始尺寸: {ow}x{oh}");
 				}
@@ -1010,6 +1035,40 @@ impl ImageViewer {
 		}
 	}
 }
+//复制图片逻辑
+impl ImageViewer {
+	fn copy_to_clipboard(&mut self) {
+		let Some(src) = self.source.as_ref() else {
+			self.status = "没有可复制的图片".to_owned();
+			return;
+		};
+
+		let rotated = Self::rotated_image(src, self.rotation_deg);
+		let (w, h) = rotated.dimensions();
+		let img_data = arboard::ImageData {
+			width: w as usize,
+			height: h as usize,
+			bytes: std::borrow::Cow::Owned(rotated.into_raw()),
+		};
+
+		let mut clipboard = match arboard::Clipboard::new() {
+			Ok(c) => c,
+			Err(err) => {
+				self.status = format!("无法访问剪贴板: {err}");
+				return;
+			}
+		};
+
+		match clipboard.set_image(img_data) {
+			Ok(()) => {
+				self.status = format!("已复制图片到剪贴板 ({w}x{h})");
+			}
+			Err(err) => {
+				self.status = format!("复制到剪贴板失败: {err}");
+			}
+		}
+	}
+}
 
 impl ImageViewer {
 	fn open_file_dialog(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -1108,10 +1167,10 @@ impl ImageViewer {
 					self.open_file_dialog(ctx, frame);
 				}
 
-				ui.separator();
-				if ui.button("粘贴图片").clicked() {
-					self.paste_from_clipboard(ctx);
-				}
+				//ui.separator();
+				//if ui.button("粘贴图片").clicked() {
+				//	self.paste_from_clipboard(ctx);
+				//}
 
 				if self.texture.is_some() {
 					ui.separator();
@@ -1130,15 +1189,6 @@ impl ImageViewer {
 					//	self.fit_to(FitMode::Height);
 					//}
 
-					//ui.separator();
-					//ui.menu_button("旋转", |ui| {
-					//	if ui.button("↺ 逆时针 90°").clicked() {
-					//		self.rotate_by(-90.0);
-					//	}
-					//	if ui.button("↻ 顺时针 90°").clicked() {
-					//		self.rotate_by(90.0);
-					//	}
-					//});
 					ui.separator();
 					egui::containers::menu::MenuButton::new("旋转")
 						.config(
@@ -1195,10 +1245,50 @@ impl ImageViewer {
 							);
 						});
 					});
-					ui.separator();
-					if ui.button("另存为").clicked() {
-						self.save_as_dialog(frame);
+					//ui.separator();
+					//if ui.button("另存为").clicked() {
+					//	self.save_as_dialog(frame);
+					//}
+				}
+
+				ui.separator();
+				if self.texture.is_none() {
+					if ui.button("粘贴图片").clicked() {
+						self.paste_from_clipboard(ctx);
 					}
+				} else {
+					egui::containers::menu::MenuButton::new("更多")
+					.config(
+						egui::containers::menu::MenuConfig::new()
+						.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+					)
+					.ui(ui, |ui| {
+						let has_image = self.texture.is_some();
+
+						if ui.add_enabled(has_image, egui::Button::new("复制图片(Ctrl+C)")).clicked()
+						{
+							self.copy_to_clipboard();
+							ui.close();
+						}
+
+						if ui.button("粘贴图片 (Ctrl+V)").clicked() {
+							self.paste_from_clipboard(ctx);
+							ui.close();
+						}
+
+						ui.separator();
+
+						if ui.add_enabled(has_image, egui::Button::new("另存为")).clicked()
+						{
+							self.save_as_dialog(frame);
+							ui.close();
+						}
+					});
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						if ui.button("帮助").clicked() {
+							self.show_help = !self.show_help;
+						}
+					});
 				}
 			});
 		});
@@ -1214,6 +1304,39 @@ impl ImageViewer {
 				if self.texture.is_some() {
 					ui.separator();
 					ui.label(format!("缩放: {:.0}%", self.zoom * 100.0));
+					//ui.scope(|ui| {
+					//	let label_color = ui.visuals().widgets.noninteractive.fg_stroke.color; // 普通文字颜色
+					//	let widgets = &mut ui.style_mut().visuals.widgets;
+					//	widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT; // 平时无背景
+					//	widgets.inactive.bg_stroke = egui::Stroke::NONE;            // 平时无边框
+					//	widgets.inactive.fg_stroke.color = label_color; // 文字颜色与普通 label 一致
+					//	let label = if self.swap_zoom_modes {
+					//		"缩放中心：鼠标位置"
+					//	} else {
+					//		"缩放中心：画布中心"
+					//	};
+					//	ui.menu_button(label, |ui| {
+					//		if ui
+					//			.selectable_label(!self.swap_zoom_modes, "以布画为中心位置缩放")
+					//				.clicked()
+					//		{
+					//			self.swap_zoom_modes = false;
+					//			ui.close();
+					//		}
+					//		if ui
+					//			.selectable_label(self.swap_zoom_modes, "以鼠标位置为中心缩放")
+					//				.clicked()
+					//		{
+					//			self.swap_zoom_modes = true;
+					//			ui.close();
+					//		}
+					//	});
+					//});
+					let label = if self.swap_zoom_modes { "缩放中心：鼠标位置" } else { "缩放中心：画布中心" };
+					flat_menu_button(ui, label, |ui| {
+						menu_value(ui, &mut self.swap_zoom_modes, false, "以画布为中心位置缩放");
+						menu_value(ui, &mut self.swap_zoom_modes, true, "以鼠标位置为中心缩放");
+					});
 					ui.separator();
 					let text = if self.rotation_deg == 0.0 {
 						"未旋转 (原方向)".to_owned()
@@ -1267,10 +1390,48 @@ impl ImageViewer {
 				self.reset_view();
 			}
 
-			let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-			if scroll_y != 0.0 && resp.hovered() {
-				let factor = (scroll_y * 0.001).exp();
-				self.zoom = (self.zoom * factor).clamp(0.05, 20.0);
+			//缩放逻辑
+			let (scroll_y, zoom_delta, pointer_pos) = ui.input(|i| {
+				(
+					i.smooth_scroll_delta.y, // 普通滚轮（按住 Ctrl 时 egui 会把它清零）
+					i.zoom_delta(),          // Ctrl+滚轮 / 触控板捏合，1.0 表示没有缩放
+					i.pointer.hover_pos(),
+				)
+			});
+
+			if resp.hovered() {
+				//// 普通滚轮：以画布中心缩放
+				//if scroll_y != 0.0 {
+				//	let factor = (scroll_y * 0.002).exp();
+				//	self.zoom_by_at_center(factor);
+				//}
+
+				//// Ctrl+滚轮：以鼠标位置缩放
+				//if zoom_delta != 1.0 {
+				//	match pointer_pos {
+				//		Some(p) => self.zoom_by_at_point(zoom_delta, p, canvas_rect.center()),
+				//		None => self.zoom_by_at_center(zoom_delta),
+				//	}
+				//}
+				let wheel_at_cursor = self.swap_zoom_modes;
+				let ctrl_at_cursor = !self.swap_zoom_modes;
+
+				// 普通滚轮
+				if scroll_y != 0.0 {
+					let factor = (scroll_y * 0.002).exp();
+					match (wheel_at_cursor, pointer_pos) {
+						(true, Some(p)) => self.zoom_by_at_point(factor, p, canvas_rect.center()),
+						_ => self.zoom_by_at_center(factor),
+					}
+				}
+
+				// Ctrl+滚轮
+				if zoom_delta != 1.0 {
+					match (ctrl_at_cursor, pointer_pos) {
+						(true, Some(p)) => self.zoom_by_at_point(zoom_delta, p, canvas_rect.center()),
+						_ => self.zoom_by_at_center(zoom_delta),
+					}
+				}
 			}
 
 			let draw_size = tex_size * self.zoom;
@@ -1292,6 +1453,23 @@ impl ImageViewer {
 		// 有文本框获得焦点时不触发，避免以后加输入框后按键冲突
 		if ctx.wants_keyboard_input() {
 			return;
+		}
+
+		let copy_pressed = ctx.input(|i| {
+			i.events.iter().any(|e| match e {
+				egui::Event::Copy => true,
+				egui::Event::Key {
+					key: egui::Key::C,
+					pressed: true,
+					modifiers,
+					..
+				} => modifiers.command || modifiers.ctrl,
+				_ => false,
+			})
+		});
+
+		if copy_pressed {
+			self.copy_to_clipboard();
 		}
 
 		let ctrl_v_released = ctx.input(|i| {
@@ -1324,6 +1502,7 @@ impl ImageViewer {
 	fn perform(&mut self, ctx: &egui::Context, action: Action, frame: &mut eframe::Frame) {
 		match action {
 			Action::Open => self.open_file_dialog(ctx, frame),
+			Action::Copy => self.copy_to_clipboard(),
 			Action::Paste => self.paste_from_clipboard(ctx),
 			Action::RotateCw => self.rotate_by(90.0),
 			Action::RotateCcw => self.rotate_by(-90.0),
@@ -1407,46 +1586,98 @@ impl eframe::App for ImageViewer {
 		self.show_bottom_bar(ctx);
 		self.show_canvas(ctx);
 		self.show_drag_overlay(ctx);
+		self.show_help_window(ctx);
 	}
 }
 
 fn main() -> eframe::Result {
 	let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
 	let options = eframe::NativeOptions {
-		viewport: egui::ViewportBuilder::default().with_inner_size([800.0, 900.0]),
 		//renderer: eframe::Renderer::Wgpu,
+		viewport: egui::ViewportBuilder::default()
+			.with_inner_size([800.0, 900.0])
+			.with_icon(load_icon(include_bytes!("../assets/icon.png")))
+			.with_app_id("qingkan"),
 		..Default::default()
 	};
 	eframe::run_native(
 		"轻看·图片查看器",
 		options,
 		Box::new(move |cc| {
-			setup_fonts(&cc.egui_ctx);
+			setup_fonts(&cc.egui_ctx, include_bytes!("../assets/wqy-microhei.ttc"));
 			Ok(Box::new(ImageViewer::with_initial_path(&cc.egui_ctx, initial_path)))
 		}),
 	)
 }
-//中文字体
-fn setup_fonts(ctx: &egui::Context) {
-	let mut fonts = egui::FontDefinitions::default();
 
-	// 加载文泉驿
-	fonts.font_data.insert(
-		"wqy".to_owned(),
-		egui::FontData::from_static(include_bytes!("../assets/wqy-microhei.ttc")).into(),
-	);
+//帮助窗口
+const HELP_KEYS: &[(&str, &str)] = &[
+	("Ctrl+O", "打开图片"),
+	("Ctrl+C", "复制当前图片到剪贴板"),
+	("Ctrl+V", "从剪贴板粘贴图片"),
+	("R", "顺时针旋转 90°"),
+	("Shift+R", "逆时针旋转 90°"),
+	("A", "原始尺寸（100%）"),
+	("Shift+A", "以完整分辨率显示（大图默认会缩小显示）"),
+	("F", "适应窗口"),
+	("Ctrl+W", "适应宽度"),
+	("Ctrl+H", "适应高度"),
+	("左方向键", "上一张（在当前文件夹内循环）"),
+	("右方向键", "下一张（在当前文件夹内循环）"),
+	("Q", "退出程序"),
+];
 
-	fonts
-		.families
-		.get_mut(&egui::FontFamily::Proportional)
-		.unwrap()
-		.push("wqy".to_owned()); // 使用 .push() 放在最后
+const HELP_MOUSE: &[(&str, &str)] = &[
+	("左键拖动", "平移图片"),
+	("双击", "恢复原始尺寸"),
+	("滚轮", "缩放（中心由状态栏的“缩放中心”决定）"),
+	("Ctrl+滚轮", "缩放（与滚轮相反的缩放中心）"),
+	("触控板捏合", "缩放"),
+	("拖入文件", "把图片文件拖进窗口即可打开"),
+];
 
-	fonts
-		.families
-		.get_mut(&egui::FontFamily::Monospace)
-		.unwrap()
-		.push("wqy".to_owned());
+impl ImageViewer {
+	fn show_help_window(&mut self, ctx: &egui::Context) {
+		if !self.show_help {
+			return;
+		}
+		// Esc 关闭
+		if ctx.input(|i| i.key_pressed(Key::Escape)) {
+			self.show_help = false;
+			return;
+		}
 
-	ctx.set_fonts(fonts);
+		let mut open = true;
+		egui::Window::new("帮助 · 快捷键与操作")
+			.open(&mut open) // 右上角的 × 按钮
+			.collapsible(false)
+			.resizable(false)
+			.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+			.show(ctx, |ui| {
+				Self::help_section(ui, "键盘快捷键", "help_keys", HELP_KEYS);
+				ui.add_space(10.0);
+				Self::help_section(ui, "鼠标操作", "help_mouse", HELP_MOUSE);
+				ui.add_space(10.0);
+				ui.weak("按 Esc 关闭此窗口");
+			});
+		if !open {
+			self.show_help = false;
+		}
+	}
+
+	fn help_section(ui: &mut egui::Ui, title: &str, grid_id: &str, rows: &[(&str, &str)]) {
+		ui.label(egui::RichText::new(title).heading());
+		ui.add_space(4.0);
+		egui::Grid::new(grid_id)
+			.num_columns(2)
+			.spacing([24.0, 6.0])
+			.striped(true)
+			.show(ui, |ui| {
+				for (key, desc) in rows {
+					ui.label(egui::RichText::new(*key).strong());
+					ui.label(*desc);
+					ui.end_row();
+				}
+			});
+	}
 }
