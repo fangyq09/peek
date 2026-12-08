@@ -3,6 +3,10 @@ name = "peek"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "ui_kit"
+path = "src/lib.rs"
+
 [dependencies]
 eframe = "0.33"
 #eframe = { version = "0.33", features = ["wgpu"] }
