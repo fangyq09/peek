@@ -16,6 +16,7 @@ rfd = "0.15"
 arboard = "3"
 resvg = "0.45"
 fast_image_resize = "5"
+ab_glyph = "0.2"
 
 [patch.crates-io]
 egui = { git = "https://github.com/fangyq09/egui-0.33.3-patch.git" }
