@@ -26,6 +26,11 @@ pub fn setup_fonts(ctx: &egui::Context, font_bytes: &'static [u8]) {
 		.unwrap()
 		.push("cjk".to_owned());
 
+	// 只含 CJK 字体的字体族：图片上的文字用它预览，保证和 ab_glyph 写进图片的字形一致
+	fonts
+		.families
+		.insert(egui::FontFamily::Name("cjk".into()), vec!["cjk".to_owned()]);
+
 	ctx.set_fonts(fonts);
 }
 

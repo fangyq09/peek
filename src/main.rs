@@ -10,14 +10,20 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use fast_image_resize as fir;
 
+mod editor;
+use editor::{BrushShape, Editor, PickTarget, Tool, Undone};
 
-use ui_kit::{flat_menu_button, menu_value, setup_fonts, load_icon};
 
-const APP_TITLE: &str = "轻看·图片查看器";
+use ui_kit::{flat_button, flat_menu_button, menu_value, setup_fonts, load_icon};
+
+const APP_TITLE: &str = "轻看·轻剪";
 const ANIM_MAX_BYTES: usize = 400 * 1024 * 1024; // 所有帧的像素总量上限
 
 const SHORTCUTS: &[(KeyboardShortcut, Action)] = &[
+	(KeyboardShortcut::new(Modifiers::COMMAND, Key::Z), Action::Undo),
+	// 带 Shift 的要放在不带的前面
 	(KeyboardShortcut::new(Modifiers::COMMAND, Key::O), Action::Open),
+	(KeyboardShortcut::new(Modifiers::SHIFT, Key::S), Action::SaveAs),
 	(KeyboardShortcut::new(Modifiers::COMMAND, Key::C), Action::Copy),
 	(KeyboardShortcut::new(Modifiers::COMMAND, Key::V), Action::Paste),
 	(KeyboardShortcut::new(Modifiers::SHIFT, Key::R), Action::RotateCcw),
@@ -30,6 +36,12 @@ const SHORTCUTS: &[(KeyboardShortcut, Action)] = &[
 	(KeyboardShortcut::new(Modifiers::NONE, Key::ArrowLeft), Action::Prev),
 	(KeyboardShortcut::new(Modifiers::NONE, Key::ArrowRight), Action::Next),
 	(KeyboardShortcut::new(Modifiers::NONE, Key::Q), Action::Quit),
+	(KeyboardShortcut::new(Modifiers::SHIFT, Key::M), Action::SelectEllipse),
+	(KeyboardShortcut::new(Modifiers::NONE, Key::M), Action::SelectRect),
+	(KeyboardShortcut::new(Modifiers::NONE, Key::B), Action::DrawFrame),
+	(KeyboardShortcut::new(Modifiers::NONE, Key::Delete), Action::Erase), 
+	(KeyboardShortcut::new(Modifiers::NONE, Key::E), Action::Eraser),
+	(KeyboardShortcut::new(Modifiers::NONE, Key::P), Action::Pencil),
 ];
 enum FitMode {
 	Width,
@@ -38,6 +50,7 @@ enum FitMode {
 #[derive(Clone, Copy)]
 enum Action {
 	Open,
+	SaveAs,
 	Copy,
 	Paste,
 	RotateCw,
@@ -50,7 +63,24 @@ enum Action {
 	Prev,
 	Next,
 	Quit,
+	SelectRect,
+	SelectEllipse,
+	Undo,
+	DrawFrame,
+	Erase, 
+	Eraser,
+	Pencil,
 }
+// 编辑浮窗
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+	Crop,   // 裁剪
+	Frame,  // 绘制图形
+	Erase,  // 删除选区
+	Eraser, // 橡皮擦
+	Pencil, // 画笔
+}
+
 #[derive(Clone, Copy)]
 enum AnimKind {
 	Gif,
@@ -103,6 +133,10 @@ struct ImageViewer {
 	max_display_edge: Option<u32>,
 	swap_zoom_modes: bool,
 	show_help: bool,
+	last_command_time: f64, // 最近一次 Ctrl（Command）处于按下状态的时间，用于判断“先松 Ctrl 后松 V”
+	editor: Editor,
+	downscaled: bool, // 当前像素是否为缩小版
+	panel: Option<Panel>, // 当前打开的浮窗，同一时间最多一个
 }
 
 impl Default for ImageViewer {
@@ -132,6 +166,10 @@ impl Default for ImageViewer {
 			max_display_edge: Some(4096),
 			swap_zoom_modes: false, //默认以布画为中心：false 
 			show_help: false,
+			last_command_time: f64::NEG_INFINITY,
+			editor: Editor::default(),
+			downscaled: false,
+			panel: None,
 		}
 	}
 }
@@ -251,6 +289,8 @@ impl ImageViewer {
 		self.pending_fit = true;
 		self.anim = None;
 		self.source = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, rgba.to_vec());
+		self.editor.reset();
+		self.downscaled = false;
 		self.set_window_title(ctx);
 		self.status = format!("尺寸: {}x{}", size[0], size[1]);
 	}
@@ -352,6 +392,8 @@ impl ImageViewer {
 		));
 		self.current_path = Some(path.to_path_buf());
 		self.svg_edge = target;
+		self.editor.reset();
+		self.downscaled = false;
 		self.reset_view();
 		self.rotation_deg = 0.0;
 		self.pending_fit = true;
@@ -549,6 +591,8 @@ fn load_animation(&mut self, ctx: &egui::Context, path: &Path) -> bool {
 		egui::TextureOptions::LINEAR,
 	));
 	self.source = Some(first_img.clone()); // 另存为保存的是"当前帧"
+	self.editor.reset();
+	self.downscaled = false;
 
 	self.anim = Some(Anim {
 		frames: vec![(first_img, first_delay)],
@@ -781,6 +825,7 @@ impl ImageViewer {
 					rgba.as_raw(),
 					Some(path.to_path_buf()),
 				);
+				self.downscaled = size[0] as u32 != ow || size[1] as u32 != oh;
 				if size[0] as u32 != ow || size[1] as u32 != oh {
 					self.status = format!("原图 {ow}x{oh} 显示 {}x{}（Shift+A原图显示）", size[0], size[1]);
 				} else if max_edge.is_none() {
@@ -805,6 +850,10 @@ impl ImageViewer {
 impl ImageViewer {
 	// 取消 4096 最大边长限制，以原始尺寸解析并重载当前图片
 	fn set_full_resolution(&mut self, ctx: &egui::Context) {
+		if self.editor.has_edits() {
+			self.status = "重新载入会丢失编辑结果，请先另存为或 Ctrl+Z 撤销".to_owned();
+			return;
+		}
 		self.max_display_edge = None;
 
 		let Some(path) = self.current_path.clone() else {
@@ -850,6 +899,19 @@ fn resize_rgba_fit(src: image::RgbaImage, limit: u32) -> Option<image::RgbaImage
     mul_div.divide_alpha_inplace(&mut dst_img).ok()?;
     image::RgbaImage::from_raw(dw, dh, dst_img.into_vec())
 }
+
+// 超过 max 个字符时省略中间部分，保留开头和结尾（按字符截取，中文安全）
+fn shorten(text: &str, max: usize) -> String {
+	let n = text.chars().count();
+	if n <= max {
+		return text.to_owned();
+	}
+	let head = max.saturating_sub(1) / 3;
+	let tail = max.saturating_sub(1) - head;
+	let start: String = text.chars().take(head).collect();
+	let end: String = text.chars().skip(n - tail).collect();
+	format!("{start}…{end}")
+}
 //保存图片辅助函数
 impl ImageViewer {
 	fn save_as_dialog(&mut self, frame: &eframe::Frame) {
@@ -865,8 +927,15 @@ impl ImageViewer {
 			.map(|s| s.to_string_lossy().into_owned())
 			.unwrap_or_else(|| "clipboard".to_owned());
 
+		let name = if self.editor.has_edits() {
+			format!("{stem}_crop.png")
+		} else {
+			format!("{stem}.png")
+		};
+
 		let mut dialog = rfd::FileDialog::new()
-			.set_file_name(format!("{stem}.png"))
+			//.set_file_name(format!("{stem}.png"))
+			.set_file_name(name)
 			.add_filter("PNG", &["png"])
 			.add_filter("JPEG", &["jpg", "jpeg"])
 			.add_filter("WebP", &["webp"])
@@ -905,10 +974,11 @@ impl ImageViewer {
 			out.save(&path)
 		};
 
-		self.status = match result {
+		let msg = match result {
 			Ok(()) => format!("已保存: {}", path.display()),
 			Err(err) => format!("保存失败: {err}"),
 		};
+		self.status = shorten(&msg, 60);
 	}
 
 	/// 按顺时针角度旋转，输出外接矩形大小的图，空白处透明
@@ -1183,12 +1253,6 @@ impl ImageViewer {
 					if ui.button("适应窗口").clicked() {
 						self.fit_inside(true); // 手动点击时允许放大小图
 					}
-					//if ui.button("适应宽度").clicked() {
-					//	self.fit_to(FitMode::Width);
-					//}
-					//if ui.button("适应高度").clicked() {
-					//	self.fit_to(FitMode::Height);
-					//}
 
 					ui.separator();
 					egui::containers::menu::MenuButton::new("旋转")
@@ -1220,6 +1284,50 @@ impl ImageViewer {
 								}
 							});
 						});
+					ui.separator();
+					ui.menu_button("编辑", |ui| {
+						let tools = [
+							//(None, "浏览（Esc）"),
+							(Some(Tool::Rect), "矩形选区（M）"),
+							(Some(Tool::Ellipse), "椭圆选区（Shift+M）"),
+						];
+						for (tool, name) in tools {
+							if ui.selectable_label(self.editor.tool == tool, name).clicked() {
+								self.editor.set_tool(tool);
+								ui.close();
+							}
+						}
+						ui.separator();
+						if ui.button("裁剪").clicked() {
+							self.open_panel(Panel::Crop);
+							ui.close();
+						}
+						ui.separator();
+						if ui.button("绘制图形").clicked() {
+							self.open_panel(Panel::Frame);
+							ui.close();
+						}
+						ui.separator();
+						if ui.button("删除选区").clicked() {
+							self.open_panel(Panel::Erase);
+							ui.close();
+						}
+						ui.separator();
+						if ui.button("橡皮擦").clicked() {
+							self.open_panel(Panel::Eraser);
+							ui.close();
+						}
+						ui.separator();
+						if ui.button("自由画笔").clicked() {
+							self.open_panel(Panel::Pencil);
+							ui.close();
+						}
+						ui.separator();
+						if ui.add_enabled(self.editor.has_edits(), egui::Button::new("撤销（Ctrl+Z）")).clicked() {
+							self.undo_edit(ctx);
+							ui.close();
+						}
+					});
 					ui.separator();
 					ui.menu_button("底色", |ui| {
 						const PRESETS: &[(&str, egui::Color32)] = &[
@@ -1279,7 +1387,7 @@ impl ImageViewer {
 
 						ui.separator();
 
-						if ui.add_enabled(has_image, egui::Button::new("另存为")).clicked()
+						if ui.add_enabled(has_image, egui::Button::new("另存为 (Shift+S)")).clicked()
 						{
 							self.save_as_dialog(frame);
 							ui.close();
@@ -1297,42 +1405,14 @@ impl ImageViewer {
 }
 //底部状态栏
 impl ImageViewer {
-	fn show_bottom_bar(&mut self, ctx: &egui::Context) {
+	fn show_bottom_bar(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
 		egui::TopBottomPanel::bottom("bottom_statusbar").show(ctx, |ui| {
-			ui.horizontal(|ui| {
+			ui.horizontal_wrapped(|ui| {
 				ui.label(&self.status);
 
 				if self.texture.is_some() {
 					ui.separator();
 					ui.label(format!("缩放: {:.0}%", self.zoom * 100.0));
-					//ui.scope(|ui| {
-					//	let label_color = ui.visuals().widgets.noninteractive.fg_stroke.color; // 普通文字颜色
-					//	let widgets = &mut ui.style_mut().visuals.widgets;
-					//	widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT; // 平时无背景
-					//	widgets.inactive.bg_stroke = egui::Stroke::NONE;            // 平时无边框
-					//	widgets.inactive.fg_stroke.color = label_color; // 文字颜色与普通 label 一致
-					//	let label = if self.swap_zoom_modes {
-					//		"缩放中心：鼠标位置"
-					//	} else {
-					//		"缩放中心：画布中心"
-					//	};
-					//	ui.menu_button(label, |ui| {
-					//		if ui
-					//			.selectable_label(!self.swap_zoom_modes, "以布画为中心位置缩放")
-					//				.clicked()
-					//		{
-					//			self.swap_zoom_modes = false;
-					//			ui.close();
-					//		}
-					//		if ui
-					//			.selectable_label(self.swap_zoom_modes, "以鼠标位置为中心缩放")
-					//				.clicked()
-					//		{
-					//			self.swap_zoom_modes = true;
-					//			ui.close();
-					//		}
-					//	});
-					//});
 					let label = if self.swap_zoom_modes { "缩放中心：鼠标位置" } else { "缩放中心：画布中心" };
 					flat_menu_button(ui, label, |ui| {
 						menu_value(ui, &mut self.swap_zoom_modes, false, "以画布为中心位置缩放");
@@ -1340,7 +1420,7 @@ impl ImageViewer {
 					});
 					ui.separator();
 					let text = if self.rotation_deg == 0.0 {
-						"未旋转 (原方向)".to_owned()
+						"未旋转".to_owned()
 					} else if (self.rotation_deg - 180.0).abs() < 0.01 {
 						"旋转180度".to_owned()
 					} else if self.rotation_deg < 180.0 {
@@ -1349,9 +1429,58 @@ impl ImageViewer {
 						format!("逆时针{:.0}度", 360.0 - self.rotation_deg)
 					};
 					ui.label(text);
+					self.show_edit_controls(ctx, ui, frame);
 				}
 			});
 		});
+	}
+}
+
+// 状态栏里的选区控件：仅在选区模式下显示
+impl ImageViewer {
+	fn show_edit_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, frame: &eframe::Frame) {
+		//if self.editor.tool.is_none() {
+		//	return;
+		//}
+		if self.editor.tool.is_none() || self.panel == Some(Panel::Crop) {
+			return;
+		}
+		let Some(tex_size) = self.texture.as_ref().map(|t| t.size_vec2()) else {
+			return;
+		};
+		let size = editor::view_size(tex_size.x as u32, tex_size.y as u32, self.rotation_deg);
+		ui.separator();
+		//if self.editor.tool == Some(Tool::Pen) {
+		//	ui.label("画笔：按住左键书写");
+		//	if self.editor.has_edits() && flat_button(ui, "保存").clicked() {
+		//		self.save_as_dialog(frame);
+		//	}
+		//	return;
+		//}
+		// 只有矩形/椭圆选区才显示宽高等控件；其他工具只在有编辑时给个保存按钮
+		if !matches!(self.editor.tool, Some(Tool::Rect | Tool::Ellipse)) {
+			if self.editor.has_edits() && flat_button(ui, "保存").clicked() {
+				self.save_as_dialog(frame);
+			}
+			return;
+		}
+		//self.editor.options_ui(ui, size, self.rotation_deg);
+		//ui.separator();
+		let can_crop = self.editor.region().is_some();
+		// 裁剪过且没有新选区时显示“保存”，重新框选后变回“裁剪”
+		if !can_crop && self.editor.has_edits() {
+			if flat_button(ui, "保存").clicked() {
+				self.save_as_dialog(frame);
+			}
+			return;
+		} 
+		//else if ui.add_enabled_ui(can_crop, |ui| flat_button(ui, "裁剪")).inner.clicked() {
+		self.editor.options_ui(ui, size, self.rotation_deg);
+		ui.separator();	
+		//ui.separator();
+		if ui.add_enabled_ui(can_crop, |ui| flat_button(ui, "裁剪")).inner.clicked() {
+			self.crop_selection(ctx);
+		}
 	}
 }
 
@@ -1381,13 +1510,17 @@ impl ImageViewer {
 			//	self.pan += resp.drag_delta();
 			//}
 			if resp.hovered() || resp.dragged() {
-				let (down, delta) = ui.input(|i| (i.pointer.primary_down(), i.pointer.delta()));
+				let browsing = self.editor.tool.is_none();
+				let (down, delta) = ui.input(|i| {
+					let down = i.pointer.middle_down() || (browsing && i.pointer.primary_down());
+					(down, i.pointer.delta())
+				});
 				if down {
 					self.pan += delta;
 				}
 			}
 
-			if resp.double_clicked() {
+			if resp.double_clicked() && self.editor.tool.is_none() {
 				self.reset_view();
 			}
 
@@ -1445,15 +1578,53 @@ impl ImageViewer {
 					.rotate(angle_rad, egui::Vec2::splat(0.5))
 					.paint_at(ui, image_rect);
 			}
+
+			let size = editor::view_size(tex_size.x as u32, tex_size.y as u32, self.rotation_deg);
+			self.editor.interact(ui, &resp, image_rect.center(), self.zoom, size, self.rotation_deg);
+			self.handle_eraser(ui, &resp, image_rect.center());
+			self.handle_pen(ui, &resp, image_rect.center());
+			self.handle_pick(ui, &resp, image_rect.center());
 		});
 	}
 }
 // 快捷键
 impl ImageViewer {
 	fn handle_shortcuts(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-		// 有文本框获得焦点时不触发，避免以后加输入框后按键冲突
+		// 记录 Ctrl 最近一次按下的时间（必须在下面的 return 之前更新）
+		let (now, command_now) = ctx.input(|i| (i.time, i.modifiers.command));
+		if command_now {
+			self.last_command_time = now;
+		}
+		let recently_command = now - self.last_command_time < 1.0;
+
+		// 粘贴：egui-winit 会拦截 Ctrl+V 的“按下”事件，所以靠 V 的“松开”事件判断；
+		// 剪贴板里是文字时则会收到 Event::Paste
+		let (v_released_with_ctrl, v_released_loose, text_paste) = ctx.input(|i| {
+			let (mut strict, mut loose, mut text) = (false, false, false);
+			for e in &i.events {
+				match e {
+					egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. } => {
+						strict |= modifiers.command;
+						// 先松开 Ctrl、后松开 V 时，V 松开事件里的修饰键已经是“未按下”
+						loose |= modifiers.command || recently_command;
+					}
+					egui::Event::Paste(_) => text = true,
+					_ => {}
+				}
+			}
+			(strict, loose, text)
+		});
+
+		// 有文本框获得焦点时不触发其它快捷键，避免按键冲突
 		if ctx.wants_keyboard_input() {
+			// 文字工具的输入框还没输入内容时，Ctrl+V 仍然粘贴图片（剪贴板是文字时交给输入框）
+			if self.editor.editing_empty_text(ctx) && v_released_with_ctrl && !text_paste {
+				self.paste_from_clipboard(ctx);
+			}
 			return;
+		}
+		if v_released_loose || text_paste {
+			self.paste_from_clipboard(ctx);
 		}
 
 		let copy_pressed = ctx.input(|i| {
@@ -1473,17 +1644,11 @@ impl ImageViewer {
 			self.copy_to_clipboard();
 		}
 
-		let ctrl_v_released = ctx.input(|i| {
-			i.events.iter().any(|e| {
-				matches!(
-					e,
-					egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. }
-					if modifiers.command
-				)
-			})
-		});
-		if ctrl_v_released {
-			self.paste_from_clipboard(ctx);
+		if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Cut))) {
+			self.crop_selection(ctx);
+		}
+		if !self.show_help && ctx.input(|i| i.key_pressed(Key::Escape)) {
+			self.editor.cancel();
 		}
 
 		let mut triggered = Vec::new();
@@ -1503,6 +1668,7 @@ impl ImageViewer {
 	fn perform(&mut self, ctx: &egui::Context, action: Action, frame: &mut eframe::Frame) {
 		match action {
 			Action::Open => self.open_file_dialog(ctx, frame),
+			Action::SaveAs => self.save_as_dialog(frame),
 			Action::Copy => self.copy_to_clipboard(),
 			Action::Paste => self.paste_from_clipboard(ctx),
 			Action::RotateCw => self.rotate_by(90.0),
@@ -1515,6 +1681,24 @@ impl ImageViewer {
 			Action::Prev => self.navigate(ctx, -1),
 			Action::Next => self.navigate(ctx, 1),
 			Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+			Action::SelectRect => self.editor.set_tool(Some(Tool::Rect)),
+			Action::SelectEllipse => self.editor.set_tool(Some(Tool::Ellipse)),
+			//Action::SelectRect | Action::SelectEllipse => {
+			//	let tool = if matches!(action, Action::SelectRect) { Tool::Rect } else { Tool::Ellipse };
+			//	self.editor.set_tool(Some(tool));
+			//}
+			Action::Undo => self.undo_edit(ctx),
+			Action::DrawFrame => self.draw_frame_selection(ctx),
+			Action::Erase => self.erase_selection(ctx),
+			// 快捷键直接进入工具，不弹浮窗
+			Action::Eraser => {
+				self.panel = None;
+				self.editor.set_tool(Some(Tool::Eraser));
+			}
+			Action::Pencil => {
+				self.panel = None;
+				self.editor.set_tool(Some(Tool::Pen));
+			}
 		}
 	}
 }
@@ -1577,17 +1761,596 @@ impl ImageViewer {
 		}
 	}
 }
+// 编辑功能与查看器的衔接（算法在 editor.rs）
+impl ImageViewer {
+	fn crop_selection(&mut self, ctx: &egui::Context) {
+		if self.anim.as_ref().is_some_and(|a| a.loading || a.frames.len() > 1) {
+			self.status = "暂不支持编辑动图".to_owned();
+			return;
+		}
+		let Some(src) = self.source.as_ref() else {
+			return;
+		};
+		let view = Self::rotated_image(src, self.rotation_deg);
+		let Some((out, r)) = self.editor.crop(&view, src.clone(), self.rotation_deg) else {
+			self.status = "请先框选区域（M 矩形，Shift+M 椭圆）".to_owned();
+			return;
+		};
+		// 让保留下来的部分停在屏幕原位置
+		let old_center = egui::vec2(view.width() as f32, view.height() as f32) / 2.0;
+		let new_center = egui::vec2(r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+		self.pan += (new_center - old_center) * self.zoom;
+		self.status = format!("已裁剪: {}x{}（Ctrl+Z 撤销）", r.w, r.h);
+		if self.downscaled {
+			self.status.push_str("，注意：基于缩小版，原分辨率请撤销后按 Shift+A");
+		}
+		self.rotation_deg = 0.0; // 旋转已经写进像素
+		self.set_pixels(ctx, out);
+	}
+
+	fn draw_frame_selection(&mut self, ctx: &egui::Context) {
+		if self.anim.as_ref().is_some_and(|a| a.loading || a.frames.len() > 1) {
+			self.status = "暂不支持编辑动图".to_owned();
+			return;
+		}
+		let Some(src) = self.source.as_ref() else {
+			return;
+		};
+		let view = Self::rotated_image(src, self.rotation_deg);
+		let Some(out) = self.editor.draw_frame(view, src.clone(), self.rotation_deg) else {
+			self.status = if self.editor.tool == Some(Tool::Text) {
+				"请先点击图片并输入文字".to_owned()
+			} else {
+				"请先框选区域（M 矩形，Shift+M 椭圆）".to_owned()
+			};
+			return;
+		};
+		self.status = "已绘制（Ctrl+Z 撤销）".to_owned();
+		self.rotation_deg = 0.0; // 旋转已经写进像素
+		self.set_pixels(ctx, out);
+	}
+	fn erase_selection(&mut self, ctx: &egui::Context) {
+		if self.anim.as_ref().is_some_and(|a| a.loading || a.frames.len() > 1) {
+			self.status = "暂不支持编辑动图".to_owned();
+			return;
+		}
+		let Some(src) = self.source.as_ref() else {
+			return;
+		};
+		let view = Self::rotated_image(src, self.rotation_deg);
+		let Some(out) = self.editor.erase(view, src.clone(), self.rotation_deg) else {
+			self.status = "请先框选区域".to_owned();
+			return;
+		};
+		self.status = "已删除选区内容（Ctrl+Z 撤销）".to_owned();
+		self.rotation_deg = 0.0;
+		self.set_pixels(ctx, out);
+	}
+
+	fn undo_edit(&mut self, ctx: &egui::Context) {
+		let Some(src) = self.source.as_mut() else {
+			return;
+		};
+		match self.editor.undo(src) {
+			None => self.status = "没有可撤销的操作".to_owned(),
+			Some(Undone::Patched(area)) => {
+				if let Some(r) = area {
+					self.upload_region(r);
+				}
+				self.status = "已撤销".to_owned();
+				ctx.request_repaint();
+			}
+			Some(Undone::Full(img, rotation)) => {
+				self.rotation_deg = rotation;
+				if self.source.as_ref().map(|s| s.dimensions()) != Some(img.dimensions()) {
+					self.pan = egui::Vec2::ZERO;
+				}
+				self.status = format!("已撤销，尺寸: {}x{}", img.width(), img.height());
+				self.set_pixels(ctx, img);
+			}
+		}
+	}
+
+	// 只替换像素和纹理，保留缩放、路径和编辑历史
+	fn set_pixels(&mut self, ctx: &egui::Context, img: image::RgbaImage) {
+		let size = [img.width() as usize, img.height() as usize];
+		let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+		if let Some(tex) = self.texture.as_mut() {
+			tex.set(ci, egui::TextureOptions::LINEAR);
+		}
+		self.anim = None;
+		self.source = Some(img);
+		ctx.request_repaint();
+	}
+}
+// 浮窗管理：同一时间最多打开一个
+impl ImageViewer {
+	/// 打开浮窗（自动关掉其他浮窗），并切到它需要的编辑工具
+	fn open_panel(&mut self, panel: Panel) {
+		self.panel = Some(panel);
+		match panel {
+			Panel::Eraser => self.editor.set_tool(Some(Tool::Eraser)),
+			Panel::Pencil => self.editor.set_tool(Some(Tool::Pen)),
+			// 裁剪和删除只支持矩形、椭圆选区
+			Panel::Crop | Panel::Erase => self.editor.ensure_shape_tool(),
+			// 绘制图形还支持直线、箭头、文字
+			Panel::Frame => {
+				if !matches!(self.editor.tool, Some(Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow | Tool::Text)) {
+					self.editor.set_tool(Some(Tool::Rect));
+				}
+			}
+		}
+	}
+
+	/// 这个浮窗现在该不该显示；工具不对（比如按 Esc 退出了）或没有图片时顺手关掉
+	fn panel_active(&mut self, panel: Panel, tool_ok: bool) -> bool {
+		if self.panel != Some(panel) {
+			return false;
+		}
+		if !tool_ok || self.texture.is_none() {
+			self.panel = None;
+			return false;
+		}
+		true
+	}
+}
+
+// 画框参数窗口
+impl ImageViewer {
+	fn show_pen_window(&mut self, ctx: &egui::Context) {
+		if !self.panel_active(Panel::Frame, self.editor.tool.is_some()) {
+			return;
+		}
+		let mut open = true;
+		let frame = egui::Frame::window(&ctx.style())
+			.inner_margin(egui::Margin::symmetric(14, 6)) // 左右 14，上下 6
+			.corner_radius(10);
+
+		egui::Window::new(egui::RichText::new("绘制图形").size(15.0))
+			.open(&mut open)
+			.frame(frame)
+			.collapsible(false)
+			.resizable(false)
+			.default_pos([20.0, 60.0])
+			.show(ctx, |ui| {
+				ui.set_width(220.0);
+				ui.add_space(4.0);
+				self.editor.pen_ui(ui);
+				ui.add_space(12.0);
+
+				//let can_draw = self.editor.region().is_some();
+				let can_draw = self.editor.has_shape();
+				let text = egui::RichText::new("绘制").color(egui::Color32::WHITE);
+				let button = egui::Button::new(text)
+					.fill(egui::Color32::from_rgb(0, 110, 200))
+					.corner_radius(6);
+				// add_sized 会让文字在按钮内居中
+				let clicked = ui
+					.add_enabled_ui(can_draw, |ui| ui.add_sized([ui.available_width(), 32.0], button))
+					.inner
+					.clicked();
+				if clicked {
+					self.draw_frame_selection(ctx);
+				}
+
+				// 提示文字始终占位，避免窗口高度跳动
+				ui.vertical_centered(|ui| {
+					let tip = if can_draw { "Ctrl+Z 可撤销" } else { "请先在图片上框选区域" };
+					ui.weak(tip);
+				});
+				ui.add_space(4.0);
+			});
+		if !open {
+			self.panel = None;
+		}
+	}
+}
+// 通栏主按钮，返回是否被点击
+fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
+	let text = egui::RichText::new(label).color(egui::Color32::WHITE);
+	let button = egui::Button::new(text)
+		.fill(egui::Color32::from_rgb(0, 110, 200))
+		.corner_radius(6);
+	ui.add_enabled_ui(enabled, |ui| ui.add_sized([ui.available_width(), 32.0], button))
+		.inner
+		.clicked()
+}
+//裁剪窗口
+impl ImageViewer {
+	fn show_crop_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+		// 按 Esc 等方式退出选区模式后，浮窗状态一并清掉
+		if !self.panel_active(Panel::Crop, self.editor.tool.is_some()) {
+			return;
+		}
+		let Some(tex_size) = self.texture.as_ref().map(|t| t.size_vec2()) else {
+			return;
+		};
+		let size = editor::view_size(tex_size.x as u32, tex_size.y as u32, self.rotation_deg);
+		let style = egui::Frame::window(&ctx.style())
+			.inner_margin(egui::Margin::symmetric(14, 6))
+			.corner_radius(10);
+		let mut open = true;
+
+		egui::Window::new(egui::RichText::new("裁剪").size(15.0))
+			.open(&mut open)
+			.frame(style)
+			.collapsible(false)
+			.resizable(false)
+			.default_pos([20.0, 60.0])
+			.show(ctx, |ui| {
+				ui.set_width(220.0);
+				ui.add_space(4.0);
+				self.editor.shape_ui(ui);
+				ui.add_space(6.0);
+				ui.weak("尺寸");
+				ui.horizontal_wrapped(|ui| self.editor.options_ui(ui, size, self.rotation_deg));
+				ui.add_space(12.0);
+
+				let can_crop = self.editor.region().is_some();
+				if primary_button(ui, can_crop, "裁剪  (Ctrl+X)") {
+					self.crop_selection(ctx);
+				}
+				if self.editor.has_edits() {
+					ui.add_space(4.0);
+					ui.vertical_centered(|ui| {
+						if ui.button("保存").clicked() {
+							self.save_as_dialog(frame);
+						}
+					});
+				}
+				ui.add_space(4.0);
+			});
+		if !open {
+			self.panel = None;
+		}
+	}
+}
+// 删除选区参数窗口
+impl ImageViewer {
+	fn show_erase_window(&mut self, ctx: &egui::Context) {
+		if !self.panel_active(Panel::Erase, self.editor.tool.is_some()) {
+			return;
+		}
+		let style = egui::Frame::window(&ctx.style())
+			.inner_margin(egui::Margin::symmetric(14, 6))
+			.corner_radius(10);
+		let mut open = true;
+
+		egui::Window::new(egui::RichText::new("删除选区").size(15.0))
+			.open(&mut open)
+			.frame(style)
+			.collapsible(false)
+			.resizable(false)
+			.default_pos([20.0, 60.0])
+			.show(ctx, |ui| {
+				ui.set_width(220.0);
+				ui.add_space(4.0);
+				self.editor.shape_ui(ui);
+				ui.add_space(6.0);
+				ui.weak("填充方式");
+				self.editor.fill_ui(ui);
+				ui.add_space(12.0);
+
+				let can_erase = self.editor.region().is_some();
+				if primary_button(ui, can_erase, "删除  (Delete)") {
+					self.erase_selection(ctx);
+				}
+				ui.vertical_centered(|ui| {
+					let tip = if can_erase { "Ctrl+Z 可撤销" } else { "请先在图片上框选区域" };
+					ui.weak(tip);
+				});
+				ui.add_space(4.0);
+			});
+		if !open {
+			self.panel = None;
+		}
+	}
+}
+//橡皮擦逻辑
+impl ImageViewer {
+	fn handle_eraser(&mut self, ui: &egui::Ui, resp: &egui::Response, center: egui::Pos2) {
+		if self.editor.tool != Some(Tool::Eraser) || self.editor.picking.is_some() {
+			return;
+		}
+		let (pressed, down, pointer) = ui.input(|i| {
+			(i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos())
+		});
+		let (Some(src), Some(p)) = (self.source.as_ref(), pointer) else {
+			self.editor.brush_end();
+			return;
+		};
+		let size = editor::view_size(src.width(), src.height(), self.rotation_deg);
+		let pos = ((p - (center - size * self.zoom / 2.0)) / self.zoom).to_pos2();
+
+		// 画出橡皮的范围
+		if resp.hovered() {
+			let radius = self.editor.brush_size as f32 / 2.0 * self.zoom;
+			let painter = ui.painter_at(resp.rect);
+			for (width, color) in [(3.0_f32, egui::Color32::BLACK), (1.0_f32, egui::Color32::WHITE)] {
+				let stroke = egui::Stroke::new(width, color);
+				match self.editor.brush_shape {
+					BrushShape::Circle => {
+						painter.circle_stroke(p, radius, stroke);
+					}
+					BrushShape::Square => {
+						let r = egui::Rect::from_center_size(p, egui::Vec2::splat(radius * 2.0));
+						painter.rect_stroke(r, 0.0, stroke, egui::StrokeKind::Middle);
+					}
+				}
+			}
+			ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+		}
+
+		if pressed && resp.hovered() {
+			if self.anim.as_ref().is_some_and(|a| a.loading || a.frames.len() > 1) {
+				self.status = "暂不支持编辑动图".to_owned();
+				return;
+			}
+			if editor::is_identity(self.rotation_deg) {
+				// 没有旋转：直接在原图上擦，只保存碰到的小块
+				self.editor.brush_begin(src, None, pos);
+			} else {
+				let before = src.clone();
+				let view = Self::rotated_image(src, self.rotation_deg);
+				self.editor.brush_begin(&view, Some((before, self.rotation_deg)), pos);
+				self.rotation_deg = 0.0;
+				self.set_pixels(ui.ctx(), view);
+			}
+		}
+		if !down {
+			self.editor.brush_end();
+			return;
+		}
+		if !self.editor.stroking() || (!pressed && ui.input(|i| i.pointer.delta()) == egui::Vec2::ZERO) {
+			return;
+		}
+		let Some(img) = self.source.as_mut() else {
+			return;
+		};
+		if let (Some(r), Some(tex)) = (self.editor.brush_move(img, pos), self.texture.as_mut()) {
+			let part = image::imageops::crop_imm(img, r.x, r.y, r.w, r.h).to_image();
+			let ci = egui::ColorImage::from_rgba_unmultiplied([r.w as usize, r.h as usize], part.as_raw());
+			tex.set_partial([r.x as usize, r.y as usize], ci, egui::TextureOptions::LINEAR);
+		}
+	}
+}
+// 屏幕上的点 v（视图像素坐标）对应的原图像素颜色；落在旋转后的空白处时为 None
+fn pixel_at(src: &image::RgbaImage, v: egui::Vec2, size: egui::Vec2, deg: f32) -> Option<[u8; 4]> {
+	let (sin, cos) = deg.rem_euclid(360.0).to_radians().sin_cos();
+	let (dx, dy) = (v.x - size.x / 2.0, v.y - size.y / 2.0);
+	let sx = cos * dx + sin * dy + src.width() as f32 / 2.0;
+	let sy = -sin * dx + cos * dy + src.height() as f32 / 2.0;
+	(sx >= 0.0 && sy >= 0.0 && sx < src.width() as f32 && sy < src.height() as f32)
+		.then(|| src.get_pixel(sx as u32, sy as u32).0)
+}
+
+// 吸管取色
+impl ImageViewer {
+	fn handle_pick(&mut self, ui: &egui::Ui, resp: &egui::Response, center: egui::Pos2) {
+		let Some(target) = self.editor.picking else {
+			return;
+		};
+		// 对应的浮窗被关掉了就退出取色
+		let window_open = match target {
+			PickTarget::Pen => matches!(self.panel, Some(Panel::Frame | Panel::Pencil)),
+			PickTarget::Fill => matches!(self.panel, Some(Panel::Erase | Panel::Eraser)),
+		};
+		if !window_open {
+			self.editor.picking = None;
+			return;
+		}
+		let Some(src) = self.source.as_ref() else {
+			return;
+		};
+		let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|_| resp.hovered()) else {
+			return;
+		};
+		ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+
+		let size = editor::view_size(src.width(), src.height(), self.rotation_deg);
+		let v = (p - (center - size * self.zoom / 2.0)) / self.zoom;
+		let Some(rgba) = pixel_at(src, v, size, self.rotation_deg) else {
+			return;
+		};
+
+		// 光标旁的颜色预览
+		let painter = ui.painter_at(resp.rect);
+		let label = if rgba[3] == 0 {
+			"透明".to_owned()
+		} else {
+			format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
+		};
+		let swatch = egui::Rect::from_min_size(p + egui::vec2(16.0, 16.0), egui::Vec2::splat(22.0));
+		let label_bg = egui::Rect::from_min_size(swatch.right_top() + egui::vec2(4.0, 0.0), egui::vec2(72.0, 22.0));
+		painter.rect_filled(label_bg, 4.0, egui::Color32::from_black_alpha(190));
+		painter.text(label_bg.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), egui::Color32::WHITE);
+		painter.rect_filled(swatch, 3.0, egui::Color32::GRAY); // 透明色的底
+		let [r, g, b, a] = rgba;
+		painter.rect_filled(swatch, 3.0, egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+		painter.rect_stroke(swatch, 3.0, egui::Stroke::new(1.5_f32, egui::Color32::WHITE), egui::StrokeKind::Outside);
+
+		if resp.clicked() {
+			self.editor.set_picked(rgba);
+		}
+	}
+}
+
+// 画笔：手写笔画
+impl ImageViewer {
+	// 把 source 里某块区域同步到纹理
+	fn upload_region(&mut self, r: editor::Region) {
+		if let (Some(img), Some(tex)) = (self.source.as_ref(), self.texture.as_mut()) {
+			let part = image::imageops::crop_imm(img, r.x, r.y, r.w, r.h).to_image();
+			let ci = egui::ColorImage::from_rgba_unmultiplied([r.w as usize, r.h as usize], part.as_raw());
+			tex.set_partial([r.x as usize, r.y as usize], ci, egui::TextureOptions::LINEAR);
+		}
+	}
+
+	fn finish_pen_stroke(&mut self) {
+		let Some(img) = self.source.as_mut() else {
+			return;
+		};
+		if let Some(r) = self.editor.pen_finish(img) {
+			self.upload_region(r);
+		}
+	}
+
+	fn handle_pen(&mut self, ui: &egui::Ui, resp: &egui::Response, center: egui::Pos2) {
+		if self.editor.tool != Some(Tool::Pen) || self.editor.picking.is_some() {
+			return;
+		}
+		let (pressed, down, pointer) = ui.input(|i| {
+			(i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos())
+		});
+		let (Some(src), Some(p)) = (self.source.as_ref(), pointer) else {
+			self.finish_pen_stroke();
+			return;
+		};
+		let size = editor::view_size(src.width(), src.height(), self.rotation_deg);
+		let pos = ((p - (center - size * self.zoom / 2.0)) / self.zoom).to_pos2();
+
+		// 画笔范围预览
+		if resp.hovered() {
+			let radius = (self.editor.pen_width() as f32 / 2.0 * self.zoom).max(2.0);
+			let painter = ui.painter_at(resp.rect);
+			painter.circle_stroke(p, radius, egui::Stroke::new(3.0_f32, egui::Color32::BLACK));
+			painter.circle_stroke(p, radius, egui::Stroke::new(1.0_f32, egui::Color32::WHITE));
+			ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+		}
+
+		if pressed && resp.hovered() {
+			if self.anim.as_ref().is_some_and(|a| a.loading || a.frames.len() > 1) {
+				self.status = "暂不支持编辑动图".to_owned();
+				return;
+			}
+			if editor::is_identity(self.rotation_deg) {
+				// 没有旋转：直接在原图上画，只保存碰到的小块
+				let Some(img) = self.source.as_mut() else {
+					return;
+				};
+				if let Some(r) = self.editor.pen_begin(img, None, pos) {
+					self.upload_region(r);
+				}
+			} else {
+				let before = src.clone();
+				let mut view = Self::rotated_image(src, self.rotation_deg);
+				self.editor.pen_begin(&mut view, Some((before, self.rotation_deg)), pos);
+				self.rotation_deg = 0.0; // 旋转已经写进像素
+				self.set_pixels(ui.ctx(), view);
+			}
+			self.status = "手写中（Ctrl+Z 撤销一笔）".to_owned();
+			return;
+		}
+		if !self.editor.pen_stroking() {
+			return;
+		}
+		if !down {
+			self.finish_pen_stroke();
+		} else if ui.input(|i| i.pointer.delta()) != egui::Vec2::ZERO {
+			let Some(img) = self.source.as_mut() else {
+				return;
+			};
+			if let Some(r) = self.editor.pen_move(img, pos) {
+				self.upload_region(r);
+			}
+		}
+	}
+}
+
+// 画笔参数窗口
+impl ImageViewer {
+	fn show_pencil_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+		if !self.panel_active(Panel::Pencil, self.editor.tool == Some(Tool::Pen)) {
+			return;
+		}
+		let style = egui::Frame::window(&ctx.style())
+			.inner_margin(egui::Margin::symmetric(14, 6))
+			.corner_radius(10);
+		let mut open = true;
+
+		egui::Window::new(egui::RichText::new("画笔").size(15.0))
+			.open(&mut open)
+			.frame(style)
+			.collapsible(false)
+			.resizable(false)
+			.default_pos([20.0, 60.0])
+			.show(ctx, |ui| {
+				ui.set_width(220.0);
+				ui.add_space(4.0);
+				self.editor.pen_style_ui(ui);
+				ui.add_space(8.0);
+				ui.vertical_centered(|ui| {
+					ui.weak("按住左键书写，Ctrl+Z 撤销一笔");
+					if self.editor.has_edits() && ui.button("另存为…").clicked() {
+						self.save_as_dialog(frame);
+					}
+				});
+				ui.add_space(4.0);
+			});
+		if !open {
+			self.panel = None;
+		}
+	}
+}
+
+// 橡皮擦参数窗口
+impl ImageViewer {
+	fn show_eraser_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+		if !self.panel_active(Panel::Eraser, self.editor.tool == Some(Tool::Eraser)) {
+			return;
+		}
+		let style = egui::Frame::window(&ctx.style())
+			.inner_margin(egui::Margin::symmetric(14, 6))
+			.corner_radius(10);
+		let mut open = true;
+
+		egui::Window::new(egui::RichText::new("橡皮擦").size(15.0))
+			.open(&mut open)
+			.frame(style)
+			.collapsible(false)
+			.resizable(false)
+			.default_pos([20.0, 60.0])
+			.show(ctx, |ui| {
+				ui.set_width(220.0);
+				ui.add_space(4.0);
+				self.editor.brush_ui(ui);
+				ui.add_space(6.0);
+				ui.weak("填充方式");
+				self.editor.fill_ui(ui);
+				ui.add_space(8.0);
+				ui.vertical_centered(|ui| {
+					ui.weak("按住左键涂抹，Ctrl+Z 撤销一笔");
+					if self.editor.has_edits() && ui.button("另存").clicked() {
+						self.save_as_dialog(frame);
+					}
+				});
+				ui.add_space(4.0);
+			});
+		if !open {
+			self.panel = None;
+		}
+	}
+}
 
 impl eframe::App for ImageViewer {
 	fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
 		self.handle_shortcuts(ctx, frame);
+		// 文字输入框按了 Enter：把文字写进图片
+		if self.editor.take_text_commit() {
+			self.draw_frame_selection(ctx);
+		}
 		self.advance_animation(ctx);
 		self.handle_dropped_files(ctx);
 		self.show_top_bar(ctx, frame);
-		self.show_bottom_bar(ctx);
+		self.show_bottom_bar(ctx, frame);
 		self.show_canvas(ctx);
 		self.show_drag_overlay(ctx);
 		self.show_help_window(ctx);
+		self.show_pen_window(ctx);
+		self.show_crop_window(ctx, frame);
+		self.show_erase_window(ctx);
+		self.show_eraser_window(ctx, frame);
+		self.show_pencil_window(ctx, frame);
 	}
 }
 
@@ -1597,6 +2360,7 @@ fn main() -> eframe::Result {
 		//renderer: eframe::Renderer::Wgpu,
 		viewport: egui::ViewportBuilder::default()
 			.with_inner_size([800.0, 900.0])
+			.with_position([300.0, 30.0])
 			.with_icon(load_icon(include_bytes!("../assets/icon.png")))
 			.with_app_id("qingkan"),
 		..Default::default()
@@ -1605,7 +2369,7 @@ fn main() -> eframe::Result {
 		"轻看·图片查看器",
 		options,
 		Box::new(move |cc| {
-			setup_fonts(&cc.egui_ctx, include_bytes!("../assets/wqy-microhei.ttc"));
+			setup_fonts(&cc.egui_ctx, editor::FONT_DATA);
 			Ok(Box::new(ImageViewer::with_initial_path(&cc.egui_ctx, initial_path)))
 		}),
 	)
@@ -1614,6 +2378,7 @@ fn main() -> eframe::Result {
 //帮助窗口
 const HELP_KEYS: &[(&str, &str)] = &[
 	("Ctrl+O", "打开图片"),
+	("Shift+S", "另存为"),
 	("Ctrl+C", "复制当前图片到剪贴板"),
 	("Ctrl+V", "从剪贴板粘贴图片"),
 	("R", "顺时针旋转 90°"),
@@ -1625,12 +2390,27 @@ const HELP_KEYS: &[(&str, &str)] = &[
 	("Ctrl+H", "适应高度"),
 	("左方向键", "上一张（在当前文件夹内循环）"),
 	("右方向键", "下一张（在当前文件夹内循环）"),
+	("M", "矩形选区"),
+	("Shift+M", "椭圆选区"),
+	("Ctrl+X", "裁剪到选区"),
+	("B", "在选区内画框 / 确认直线、箭头"),
+	("Delete", "删除选区内容"),
+	("E", "橡皮擦"),
+	("P", "画笔"),
+	("Ctrl+Z", "撤销编辑"),
+	("Esc", "取消吸管 / 选区 / 直线 / 箭头 / 文字，再按退出编辑工具"),
 	("Q", "退出程序"),
 ];
 
 const HELP_MOUSE: &[(&str, &str)] = &[
-	("左键拖动", "平移图片"),
-	("双击", "恢复原始尺寸"),
+	("左键拖动", "平移图片（浏览模式）"),
+	("中键拖动", "平移图片（编辑工具下也可用）"),
+	("选区模式", "左键框选；拖边角缩放，拖内部移动"),
+	("直线 / 箭头", "左键拖出直线或箭头；拖两端调整，拖中间移动，按 B 确认"),
+	("文字", "点击图片放文字框并输入；Enter 写入，Esc 取消，拖左侧圆点移动"),
+	("画笔 / 橡皮擦", "按住左键书写 / 涂抹，Ctrl+Z 撤销一笔"),
+	("吸管取色", "点击图片取色，Esc 取消"),
+	("双击", "恢复原始尺寸（浏览模式）"),
 	("滚轮", "缩放（中心由状态栏的“缩放中心”决定）"),
 	("Ctrl+滚轮", "缩放（与滚轮相反的缩放中心）"),
 	("触控板捏合", "缩放"),
@@ -1649,16 +2429,20 @@ impl ImageViewer {
 		}
 
 		let mut open = true;
+		// 最大高度：可用区域的 80%，再扣掉标题栏和底部提示占的位置
+		let max_h = (ctx.available_rect().height() * 0.8 - 80.0).max(160.0);
 		egui::Window::new("帮助 · 快捷键与操作")
 			.open(&mut open) // 右上角的 × 按钮
 			.collapsible(false)
 			.resizable(false)
 			.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
 			.show(ctx, |ui| {
-				Self::help_section(ui, "键盘快捷键", "help_keys", HELP_KEYS);
-				ui.add_space(10.0);
-				Self::help_section(ui, "鼠标操作", "help_mouse", HELP_MOUSE);
-				ui.add_space(10.0);
+				egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+					Self::help_section(ui, "键盘快捷键", "help_keys", HELP_KEYS);
+					ui.add_space(10.0);
+					Self::help_section(ui, "鼠标操作", "help_mouse", HELP_MOUSE);
+				});
+				ui.add_space(8.0);
 				ui.weak("按 Esc 关闭此窗口");
 			});
 		if !open {
